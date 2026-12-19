@@ -443,24 +443,46 @@ def query_changes(con, since_rowid=0, overlap=0, limit=500):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("limit must be an integer >= 1")
 
-    floor_rowid = max(0, since_rowid - overlap)
     cols = _table_cols(con, "_message")
     md_col = "_contentMetadata" if "_contentMetadata" in cols else "NULL"
     ci_col = "_contentInfo" if "_contentInfo" in cols else "NULL"
     rel_id_col = "_relatedMessageId" if "_relatedMessageId" in cols else "NULL"
     rel_type_col = "_messageRelationType" if "_messageRelationType" in cols else "NULL"
+    select_sql = (
+        f"SELECT rowid,_id,_chatId,_from,_createdTime,_text,_contentType,"
+        f"{md_col},{ci_col},{rel_id_col},{rel_type_col} FROM _message"
+    )
 
     me = my_mid(con)
     max_rowid = int(con.execute("SELECT COALESCE(MAX(rowid), 0) FROM _message").fetchone()[0] or 0)
-    rows = con.execute(
-        f"SELECT rowid,_id,_chatId,_from,_createdTime,_text,_contentType,"
-        f"{md_col},{ci_col},{rel_id_col},{rel_type_col} "
-        "FROM _message WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
-        (floor_rowid, limit + 1),
-    ).fetchall()
-    has_more = len(rows) > limit
-    rows = rows[:limit]
-    new_cursor = max(since_rowid, rows[-1][0]) if rows else since_rowid
+    cursor_reset = since_rowid > max_rowid
+
+    if cursor_reset:
+        if overlap > 0 and max_rowid > 0:
+            rows = con.execute(
+                f"{select_sql} WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                (max(0, max_rowid - overlap), max_rowid),
+            ).fetchall()
+        else:
+            rows = []
+        has_more = False
+        new_cursor = max_rowid
+    else:
+        if overlap > 0 and since_rowid > 0:
+            overlap_rows = con.execute(
+                f"{select_sql} WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                (max(0, since_rowid - overlap), since_rowid),
+            ).fetchall()
+        else:
+            overlap_rows = []
+        new_rows = con.execute(
+            f"{select_sql} WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            (since_rowid, limit + 1),
+        ).fetchall()
+        has_more = len(new_rows) > limit
+        new_rows = new_rows[:limit]
+        rows = overlap_rows + new_rows
+        new_cursor = new_rows[-1][0] if new_rows else since_rowid
 
     names = {}
 
@@ -502,6 +524,7 @@ def query_changes(con, since_rowid=0, overlap=0, limit=500):
         "sinceRowid": since_rowid,
         "overlap": overlap,
         "hasMore": has_more,
+        "cursorReset": cursor_reset,
         "myMid": me,
         "rows": out,
     }

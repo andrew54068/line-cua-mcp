@@ -100,6 +100,7 @@ export interface LineChangesResult {
   sinceRowid: number;
   overlap: number;
   hasMore: boolean;
+  cursorReset: boolean;
   myMid: string | null;
   rows: LineChangeRow[];
 }

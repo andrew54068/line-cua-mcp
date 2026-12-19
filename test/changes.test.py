@@ -164,6 +164,149 @@ class ChangesAndHealthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             linedb.query_changes(con, limit=0)
 
+    def test_overlap_ge_limit_pagination_advances_without_stalling(self):
+        con = make_full_db()
+        for i in range(1, 21):
+            con.execute(
+                "INSERT INTO _message(_id,_chatId,_from,_createdTime,_text,_contentType) "
+                "VALUES(?,?,?,?,?,?)",
+                (f"msg-{i}", FRIEND_MID, FRIEND_MID, 1700000000000 + i * 1000, f"body {i}", 0),
+            )
+
+        # Case 1: since_rowid=10, overlap=5, limit=5 on a 20-row table must advance 10 -> 15 -> 20.
+        p1 = linedb.query_changes(con, since_rowid=10, overlap=5, limit=5)
+        self.assertEqual(p1["cursor"], 15)
+        self.assertTrue(p1["hasMore"])
+        self.assertFalse(p1["cursorReset"])
+        self.assertEqual([r["rowid"] for r in p1["rows"]], list(range(6, 16)))
+
+        p2 = linedb.query_changes(con, since_rowid=p1["cursor"], overlap=5, limit=5)
+        self.assertEqual(p2["cursor"], 20)
+        self.assertFalse(p2["hasMore"])
+        self.assertFalse(p2["cursorReset"])
+        self.assertEqual([r["rowid"] for r in p2["rows"]], list(range(11, 21)))
+
+        collected_new = [r["rowid"] for r in p1["rows"] if r["rowid"] > 10] + [
+            r["rowid"] for r in p2["rows"] if r["rowid"] > p1["cursor"]
+        ]
+        self.assertEqual(collected_new, list(range(11, 21)))
+
+        # Case 2: overlap=1, limit=1 from cursor=0 advances monotonically 0 -> 1 -> ... -> 20.
+        cursor = 0
+        seen_ids = []
+        seen_ids_set = set()
+        steps = 0
+        while True:
+            steps += 1
+            self.assertLessEqual(steps, 25, "pagination stalled in infinite loop")
+            prev = cursor
+            page = linedb.query_changes(con, since_rowid=cursor, overlap=1, limit=1)
+            self.assertFalse(page["cursorReset"])
+            self.assertEqual(page["cursor"], prev + 1)
+            if prev == 0:
+                self.assertEqual([r["rowid"] for r in page["rows"]], [1])
+            else:
+                self.assertEqual([r["rowid"] for r in page["rows"]], [prev, prev + 1])
+            for r in page["rows"]:
+                if r["id"] not in seen_ids_set:
+                    seen_ids_set.add(r["id"])
+                    seen_ids.append(r["id"])
+            cursor = page["cursor"]
+            if not page["hasMore"]:
+                break
+            self.assertLess(cursor, 20)
+
+        self.assertEqual(steps, 20)
+        self.assertEqual(cursor, 20)
+        self.assertEqual(seen_ids, [f"msg-{i}" for i in range(1, 21)])
+
+    def test_rowid_reuse_after_deleting_newest_row_returned_with_overlap(self):
+        con = make_full_db()
+        for i in range(1, 6):
+            con.execute(
+                "INSERT INTO _message(_id,_chatId,_from,_createdTime,_text,_contentType) "
+                "VALUES(?,?,?,?,?,?)",
+                (f"msg-{i}", FRIEND_MID, FRIEND_MID, 1700000000000 + i * 1000, f"body {i}", 0),
+            )
+
+        initial = linedb.query_changes(con, since_rowid=0)
+        self.assertEqual(initial["cursor"], 5)
+        self.assertFalse(initial["cursorReset"])
+
+        # Delete the newest row (rowid == since_rowid == 5) and insert a new message;
+        # SQLite reuses rowid 5 for the newly inserted message.
+        con.execute("DELETE FROM _message WHERE rowid = ?", (initial["cursor"],))
+        con.execute(
+            "INSERT INTO _message(_id,_chatId,_from,_createdTime,_text,_contentType) "
+            "VALUES(?,?,?,?,?,?)",
+            ("msg-5-reused", GROUP_MID, FRIEND_MID, 1700000099000, "replacement at reused rowid", 0),
+        )
+
+        res = linedb.query_changes(con, since_rowid=initial["cursor"], overlap=1, limit=1)
+        self.assertFalse(res["cursorReset"])
+        self.assertFalse(res["hasMore"])
+        self.assertEqual(res["cursor"], 5)
+        self.assertEqual(res["maxRowid"], 5)
+        self.assertEqual(len(res["rows"]), 1)
+        self.assertEqual(res["rows"][0]["rowid"], 5)
+        self.assertEqual(res["rows"][0]["id"], "msg-5-reused")
+
+    def test_vacuum_shrinking_max_rowid_sets_cursor_reset_and_reanchors(self):
+        con = make_full_db()
+        for i in range(1, 11):
+            con.execute(
+                "INSERT INTO _message(_id,_chatId,_from,_createdTime,_text,_contentType) "
+                "VALUES(?,?,?,?,?,?)",
+                (f"msg-{i}", FRIEND_MID, FRIEND_MID, 1700000000000 + i * 1000, f"body {i}", 0),
+            )
+
+        initial = linedb.query_changes(con, since_rowid=0)
+        self.assertEqual(initial["cursor"], 10)
+        self.assertEqual(initial["maxRowid"], 10)
+        self.assertFalse(initial["cursorReset"])
+
+        # Delete older rows 1..6 and VACUUM so remaining 4 rows repack to rowids 1..4 (< 10).
+        con.execute("DELETE FROM _message WHERE rowid <= 6")
+        con.commit()
+        con.execute("VACUUM")
+
+        reset_no_overlap = linedb.query_changes(con, since_rowid=initial["cursor"], overlap=0, limit=5)
+        self.assertTrue(reset_no_overlap["cursorReset"])
+        self.assertEqual(reset_no_overlap["maxRowid"], 4)
+        self.assertEqual(reset_no_overlap["cursor"], 4)
+        self.assertFalse(reset_no_overlap["hasMore"])
+        self.assertEqual(reset_no_overlap["rows"], [])
+
+        reset_with_overlap = linedb.query_changes(con, since_rowid=initial["cursor"], overlap=2, limit=1)
+        self.assertTrue(reset_with_overlap["cursorReset"])
+        self.assertEqual(reset_with_overlap["maxRowid"], 4)
+        self.assertEqual(reset_with_overlap["cursor"], 4)
+        self.assertFalse(reset_with_overlap["hasMore"])
+        self.assertEqual([r["rowid"] for r in reset_with_overlap["rows"]], [3, 4])
+        self.assertEqual([r["id"] for r in reset_with_overlap["rows"]], ["msg-9", "msg-10"])
+
+        # Subsequent inserts get rowid=5 (< old cursor 10) and are now captured immediately.
+        con.execute(
+            "INSERT INTO _message(_id,_chatId,_from,_createdTime,_text,_contentType) "
+            "VALUES(?,?,?,?,?,?)",
+            ("msg-after-vacuum", FRIEND_MID, FRIEND_MID, 1700000020000, "post-vacuum", 0),
+        )
+        nxt = linedb.query_changes(con, since_rowid=reset_no_overlap["cursor"], overlap=0, limit=5)
+        self.assertFalse(nxt["cursorReset"])
+        self.assertEqual(nxt["cursor"], 5)
+        self.assertEqual([r["id"] for r in nxt["rows"]], ["msg-after-vacuum"])
+
+        # Full DB reset / empty table with stale non-zero cursor re-anchors to 0.
+        con.execute("DELETE FROM _message")
+        con.commit()
+        con.execute("VACUUM")
+        wiped = linedb.query_changes(con, since_rowid=nxt["cursor"], overlap=2, limit=5)
+        self.assertTrue(wiped["cursorReset"])
+        self.assertEqual(wiped["maxRowid"], 0)
+        self.assertEqual(wiped["cursor"], 0)
+        self.assertFalse(wiped["hasMore"])
+        self.assertEqual(wiped["rows"], [])
+
     def test_direction_reply_content_types_flex_text_and_caching(self):
         # Verify expanded CT entries while keeping existing ones intact.
         self.assertIsNone(linedb.CT[0])
