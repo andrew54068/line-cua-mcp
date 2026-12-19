@@ -16,18 +16,28 @@
 # Decryption: apsw-sqlite3mc with PRAGMA cipher='aes128cbc', kdf_iter=1.
 #
 # CLI:  linedb.py status
+#       linedb.py health
 #       linedb.py list-chats [--limit N]
+#       linedb.py changes [--since-rowid N] [--overlap K] [--limit M]
 #       linedb.py read <chat-name-or-id> [--limit N]
 #       linedb.py search <text> [--limit N]
 #       linedb.py attachments <chat-name-or-id> [--kind image|video|audio|file|sticker] [--limit N]
 #       linedb.py attachment-sources <message-id>   (internal; includes the media key)
-import sys, os, re, json, time, shutil, hashlib, tempfile, datetime, subprocess, argparse, atexit
+import sys, os, re, json, time, shutil, hashlib, sqlite3, tempfile, datetime, subprocess, argparse, atexit
 from zoneinfo import ZoneInfo
 
 try:
     import apsw
+    _APSW_ERR = None
 except Exception as e:  # pragma: no cover
-    print(json.dumps({"error": f"apsw-sqlite3mc not installed: {e}"})); sys.exit(2)
+    apsw = None
+    _APSW_ERR = e
+
+
+def _require_apsw():
+    if apsw is None or not hasattr(apsw, "Connection"):
+        print(json.dumps({"error": f"apsw-sqlite3mc not installed: {_APSW_ERR or 'apsw unavailable'}"}))
+        sys.exit(2)
 
 HELPER_APP = os.environ.get("LINE_READER_APP") or os.path.expanduser("~/Applications/LINE Reader.app")
 
@@ -85,6 +95,7 @@ def snapshot(want_key=True):
 
 
 def open_snapshot(folder, key):
+    _require_apsw()
     con = apsw.Connection(os.path.join(folder, "m.edb"), flags=apsw.SQLITE_OPEN_READONLY)
     con.pragma("cipher", "aes128cbc")
     con.pragma("kdf_iter", 1)
@@ -118,7 +129,7 @@ def chat_name(con, chat_id):
         sq = con.execute("SELECT _name FROM _square WHERE _mid=?", (chat_id,)).fetchone()
         if sq and sq[0]:
             return sq[0]
-    except apsw.SQLError:
+    except (sqlite3.OperationalError, getattr(apsw, "SQLError", Exception)):
         pass
     ct = con.execute(
         "SELECT _displayNameOverridden,_displayName,_targetProfileDetail FROM _contact WHERE _mid=?",
@@ -139,10 +150,18 @@ def chat_name(con, chat_id):
     return None
 
 
+def _table_cols(con, table):
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
 def list_chats(con, limit=50):
+    cols = _table_cols(con, "_chat")
+    unread_col = "_unreadCount" if "_unreadCount" in cols else "0"
+    first_unread_col = "_firstUnreadId" if "_firstUnreadId" in cols else "NULL"
     out = []
-    for cid, lut, last in con.execute(
-        "SELECT _id,_lastUpdatedTime,_lastMessage FROM _chat ORDER BY _lastUpdatedTime DESC LIMIT ?",
+    for cid, lut, unread, first_unread in con.execute(
+        f"SELECT _id,_lastUpdatedTime,{unread_col},{first_unread_col} "
+        "FROM _chat ORDER BY _lastUpdatedTime DESC LIMIT ?",
         (limit,),
     ):
         out.append({
@@ -153,6 +172,8 @@ def list_chats(con, limit=50):
             # rooms "m", LINE Square "t", and any future/unknown prefix) as a
             # group so the send guard fails CLOSED on unknown chat types.
             "isGroup": cid[:1] != "u",
+            "unreadCount": int(unread or 0),
+            "firstUnreadId": first_unread or None,
         })
     return out
 
@@ -179,8 +200,9 @@ def resolve_chat(con, name):
 
 
 # LINE message _contentType -> label for non-text messages
-CT = {0: None, 1: "[image]", 2: "[video]", 3: "[audio]", 7: "[sticker]",
-      6: "[call]", 13: "[contact]", 14: "[file]", 16: "[album]"}
+CT = {0: None, 1: "[image]", 2: "[video]", 3: "[audio]", 6: "[call]",
+      7: "[sticker]", 13: "[contact]", 14: "[file]", 15: "[location]",
+      16: "[album]", 17: "[rich]", 18: "[event]", 20: "[payment]", 22: "[flex]"}
 # contentTypes whose message carries one attachment (album/16 is a set of posts)
 KIND = {1: "image", 2: "video", 3: "audio", 7: "sticker", 14: "file"}
 
@@ -285,8 +307,11 @@ def attachment_label(a):
 
 def read_history(con, chat_id, limit=0):
     me = my_mid(con)
+    cols = _table_cols(con, "_message")
+    md_col = "_contentMetadata" if "_contentMetadata" in cols else "NULL"
+    ci_col = "_contentInfo" if "_contentInfo" in cols else "NULL"
     rows = con.execute(
-        "SELECT _createdTime,_from,_text,_contentType,_id,_contentMetadata,_contentInfo FROM _message "
+        f"SELECT _createdTime,_from,_text,_contentType,_id,{md_col},{ci_col} FROM _message "
         "WHERE _chatId=? ORDER BY _createdTime", (chat_id,)
     ).fetchall()
     if limit and limit > 0:
@@ -395,6 +420,119 @@ def chat_coverage(con, chat_id):
     }
 
 
+def _chat_kind(cid):
+    p = (cid or "")[:1]
+    if p == "u":
+        return "1:1"
+    if p == "c":
+        return "group"
+    if p == "r":
+        return "room"
+    if p in ("m", "t"):
+        return "square"
+    return "other"
+
+
+def query_changes(con, since_rowid=0, overlap=0, limit=500):
+    """Incrementally read messages ordered by SQLite rowid ASC so late-synced
+    messages with older _createdTime but newer rowid are never missed."""
+    if isinstance(since_rowid, bool) or not isinstance(since_rowid, int) or since_rowid < 0:
+        raise ValueError("since_rowid must be an integer >= 0")
+    if isinstance(overlap, bool) or not isinstance(overlap, int) or overlap < 0:
+        raise ValueError("overlap must be an integer >= 0")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be an integer >= 1")
+
+    floor_rowid = max(0, since_rowid - overlap)
+    cols = _table_cols(con, "_message")
+    md_col = "_contentMetadata" if "_contentMetadata" in cols else "NULL"
+    ci_col = "_contentInfo" if "_contentInfo" in cols else "NULL"
+    rel_id_col = "_relatedMessageId" if "_relatedMessageId" in cols else "NULL"
+    rel_type_col = "_messageRelationType" if "_messageRelationType" in cols else "NULL"
+
+    me = my_mid(con)
+    max_rowid = int(con.execute("SELECT COALESCE(MAX(rowid), 0) FROM _message").fetchone()[0] or 0)
+    rows = con.execute(
+        f"SELECT rowid,_id,_chatId,_from,_createdTime,_text,_contentType,"
+        f"{md_col},{ci_col},{rel_id_col},{rel_type_col} "
+        "FROM _message WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+        (floor_rowid, limit + 1),
+    ).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    new_cursor = max(since_rowid, rows[-1][0]) if rows else since_rowid
+
+    names = {}
+
+    def resolve_name(mid):
+        if not mid:
+            return None
+        if mid not in names:
+            names[mid] = chat_name(con, mid)
+        return names[mid]
+
+    out = []
+    for rowid, mid, cid, frm, t, text, ct, md, ci, rel_id, rel_type in rows:
+        is_out = me is not None and frm == me
+        att = attachment_meta(ct, text, md, ci)
+        body = attachment_label(att) if att else (text if text else CT.get(ct, f"[type={ct}]"))
+        item = {
+            "rowid": rowid,
+            "id": mid,
+            "chatId": cid,
+            "chat": resolve_name(cid),
+            "chatKind": _chat_kind(cid),
+            "isGroup": (cid or "")[:1] != "u",
+            "senderMid": frm,
+            "sender": "me" if is_out else (resolve_name(frm) or frm),
+            "direction": "out" if is_out else "in",
+            "time": iso(t),
+            "ts": t,
+            "contentType": ct,
+            "text": body,
+            "replyTo": rel_id if (_int(rel_type) == 3 and rel_id) else None,
+        }
+        if att is not None:
+            item["attachment"] = att
+        out.append(item)
+
+    return {
+        "cursor": new_cursor,
+        "maxRowid": max_rowid,
+        "sinceRowid": since_rowid,
+        "overlap": overlap,
+        "hasMore": has_more,
+        "myMid": me,
+        "rows": out,
+    }
+
+
+def query_health(con, *, line_running=None, source_db=None, snapshot_folder=None, now_ms=None):
+    """Aggregate local DB counts, max rowid, and newest message freshness."""
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    row = con.execute("SELECT count(*), COALESCE(max(rowid), 0), max(_createdTime) FROM _message").fetchone()
+    msg_count = row[0] if row else 0
+    max_rowid = int(row[1] or 0) if row else 0
+    tmax = row[2] if row and row[2] is not None else None
+    chat_count = con.execute("SELECT count(*) FROM _chat").fetchone()[0]
+    out = {
+        "messageCount": msg_count,
+        "maxRowid": max_rowid,
+        "chatCount": chat_count,
+        "newestMessage": iso(tmax),
+        "newestAgeSeconds": round((now_ms - tmax) / 1000) if tmax else None,
+    }
+    if source_db is not None:
+        out["db"] = source_db
+    if snapshot_folder is not None:
+        wal_path = os.path.join(snapshot_folder, "m.edb-wal")
+        out["walBytes"] = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+    if line_running is not None:
+        out["lineRunning"] = bool(line_running)
+    return out
+
+
 TZ = ZoneInfo("Asia/Taipei")
 
 
@@ -481,7 +619,12 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
+    sub.add_parser("health")
     p = sub.add_parser("list-chats"); p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("changes")
+    p.add_argument("--since-rowid", dest="since_rowid", type=int, default=0)
+    p.add_argument("--overlap", type=int, default=0)
+    p.add_argument("--limit", type=int, default=500)
     p = sub.add_parser("read"); p.add_argument("name"); p.add_argument("--limit", type=int, default=0)
     p = sub.add_parser("coverage"); p.add_argument("name")
     p = sub.add_parser("files"); p.add_argument("chat_id"); p.add_argument("--since", type=int, default=0)
@@ -495,6 +638,7 @@ def main():
     p.add_argument("--thread", help="clean thread name for frontmatter/title (default: resolved chat name)")
     p.add_argument("--owner", help="self label override (default: LINE profile display name)")
     a = ap.parse_args()
+    _require_apsw()
 
     if a.cmd == "status":
         out = {"helper": HELPER_APP, "helperInstalled": os.path.isdir(HELPER_APP),
@@ -515,9 +659,51 @@ def main():
             out["detail"] = str(e)
         print(json.dumps(out, ensure_ascii=False, indent=2)); return
 
+    if a.cmd == "health":
+        try:
+            line_running = subprocess.run(["pgrep", "-qx", "LINE"]).returncode == 0
+        except FileNotFoundError:
+            line_running = False
+        out = {"ok": False, "helperInstalled": os.path.isdir(HELPER_APP),
+               "decryptOk": False, "db": None, "walBytes": 0, "lineRunning": line_running}
+        try:
+            folder, res, key = snapshot()
+            wal_path = os.path.join(folder, "m.edb-wal")
+            wal_bytes = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+            out.update(helperInstalled=True, db=res.get("source"), walBytes=wal_bytes)
+            if not key:
+                raise SystemExit(json.dumps({"error": "DB key unavailable", "hint":
+                    res.get("keyError") or "set $LINE_DB_KEY or keychain service 'line-cua-mcp-dbkey'"}))
+            con = open_snapshot(folder, key)
+            out = {
+                "ok": True,
+                "helperInstalled": True,
+                "decryptOk": True,
+                "db": res.get("source"),
+                "walBytes": wal_bytes,
+                "lineRunning": line_running,
+                **query_health(con, line_running=line_running, source_db=res.get("source"), snapshot_folder=folder),
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2)); return
+        except SystemExit as e:
+            detail = str(e)
+            try:
+                err_obj = json.loads(detail)
+                out["error"] = err_obj["error"] if isinstance(err_obj, dict) and err_obj.get("error") else detail
+            except Exception:
+                out["error"] = detail
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            sys.exit(1)
+
+    if a.cmd == "changes" and (a.since_rowid < 0 or a.overlap < 0 or a.limit < 1):
+        print(json.dumps({"error": "changes requires --since-rowid >= 0, --overlap >= 0, --limit >= 1"}))
+        sys.exit(2)
+
     con = open_db()
     if a.cmd == "list-chats":
         print(json.dumps(list_chats(con, a.limit), ensure_ascii=False, indent=2))
+    elif a.cmd == "changes":
+        print(json.dumps(query_changes(con, a.since_rowid, a.overlap, a.limit), ensure_ascii=False, indent=2))
     elif a.cmd == "read":
         cid = resolve_chat(con, a.name)
         msgs = read_history(con, cid, a.limit)

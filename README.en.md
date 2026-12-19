@@ -36,6 +36,7 @@ Success returns `downloaded.path` and `downloaded.bytes` only after LINE records
 | `line_status` | Report LINE UI availability plus local DB/key/decryption status. LINE does **not** need to be running for DB-backed reads; only UI tools require it. |
 | `list_chats` | List recent chats from the local DB: name, chatId, last-activity time, and whether it is a group. Fully backgrounded. |
 | `read_history` | Read a chat's history (present in the local DB) by name or chatId from the decrypted DB: text, direction, absolute timestamps, plus a local-coverage footer. No cursor, focus change, OCR, or scrolling. |
+| `read_changes` | Incrementally poll new messages across all chats from the local DB by SQLite `rowid` (`sinceRowid`, `overlap`, `limit`), catching late-synced messages with older timestamps. Fully backgrounded. |
 | `sync_older_messages` | **Best-effort, UI-driven (not background):** foregrounds LINE and scrolls a chat upward so LINE backfills older messages into the local DB. Cursor-free, focus restored. Reports before/after coverage. Requires LINE running. |
 | `list_attachments` | List a chat's attachments (images, videos, voice, files such as PDF/Word/Excel, stickers) from the local DB, newest first, with message id, file name, size, and server-copy expiry. Fully background, no network. |
 | `get_attachment` | Get one attachment by message id. Default reads the local cache only (copied through LINE Reader and decrypted); `download:true` uses LINE's official UI (see above). |

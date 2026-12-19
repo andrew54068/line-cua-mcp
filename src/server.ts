@@ -15,7 +15,7 @@ import {
 } from "./line.js";
 import { sendFiles, type SendFilesOptions } from "./files.js";
 import { checkPermissions } from "./driver.js";
-import { dbStatus, listChats, readChat, formatHistory, listAttachments } from "./linedb.js";
+import { dbStatus, listChats, readChat, readChanges, formatHistory, listAttachments } from "./linedb.js";
 import { getAttachment } from "./attachments.js";
 import { readFile } from "node:fs/promises";
 
@@ -28,7 +28,7 @@ const TOOLS = [
   {
     name: "line_status",
     description:
-      "Report LINE UI availability plus local DB/key/decryption status. LINE does not need to be running for DB-backed reads (`list_chats` / `read_history`); only UI tools (`select_chat` / `send_message`) require a running LINE app. Does not move the cursor or change focus.",
+      "Report LINE UI availability plus local DB/key/decryption status. LINE does not need to be running for DB-backed reads (`list_chats` / `read_history` / `read_changes`); only UI tools (`select_chat` / `send_message`) require a running LINE app. Does not move the cursor or change focus.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -59,6 +59,32 @@ const TOOLS = [
         },
       },
       required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_changes",
+    description:
+      "Incrementally read new messages across all chats from LINE's local encrypted database ordered by SQLite rowid — fully background, no cursor, no window focus change, no OCR. Safe against late-arriving synced messages with older timestamps: pass the returned `cursor` as `sinceRowid` on the next poll (and optional `overlap` for idempotent re-reads).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sinceRowid: {
+          type: "integer",
+          description: "Return messages with SQLite rowid > sinceRowid - overlap. Default 0.",
+          minimum: 0,
+        },
+        overlap: {
+          type: "integer",
+          description: "Re-read up to K rowids at or below sinceRowid for idempotent overlap. Default 0.",
+          minimum: 0,
+        },
+        limit: {
+          type: "integer",
+          description: "Max rows to return. Default 500.",
+          minimum: 1,
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -211,6 +237,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case "read_history": {
         const hist = await readChat(String((args as any).name), (args as any).limit ?? 0);
         return ok(formatHistory(hist));
+      }
+      case "read_changes": {
+        const res = await readChanges({
+          sinceRowid: (args as any).sinceRowid,
+          overlap: (args as any).overlap,
+          limit: (args as any).limit,
+        });
+        return ok(JSON.stringify(res, null, 2));
       }
       case "list_chats": {
         const chats = await listChats((args as any).limit ?? 50);

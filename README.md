@@ -36,6 +36,7 @@ macOS 專用的 LINE Desktop MCP server。**讀取**訊息時，直接讀 LINE �
 | `line_status` | 回報 LINE UI 是否可用，以及本機 DB／金鑰／解密狀態。DB-backed 讀取（`list_chats` / `read_history`）不需要 LINE 正在執行；只有 UI 工具需要。 |
 | `list_chats` | 從本機 DB 列出最近聊天（name、chatId、最後活動時間、是否群組）。完全背景執行。 |
 | `read_history` | 依名稱或 chatId 從已解密的本機 DB 讀取聊天**本機已存的**歷史紀錄：文字、direction、絕對時間戳，並附本機涵蓋範圍。不移動游標、不切前景、不用 OCR。 |
+| `read_changes` | 依 SQLite `rowid` 游標（`sinceRowid`、`overlap`、`limit`）從本機 DB 增量讀取跨聊天室新訊息，不會漏掉時間戳較舊但較晚同步的訊息。完全背景執行。 |
 | `sync_older_messages` | **盡力而為、走 UI（非背景）：** 讓 LINE 跳到前景並把聊天往上捲，促使 LINE 把較舊訊息回補進本機 DB。不移動游標、會還原焦點，並回報前後涵蓋範圍。需要 LINE 正在執行。 |
 | `list_attachments` | 從本機 DB 列出聊天的附件（圖片、影片、語音、PDF／Word／Excel 等檔案、貼圖），最新在前，含訊息 ID、檔名、大小、LINE 伺服器副本到期日。完全背景執行，不連網。 |
 | `get_attachment` | 依訊息 ID 取得單一附件。預設只讀本機快取（經 LINE Reader 複製並解密）；`download:true` 才走 LINE 官方介面下載（見上方）。 |

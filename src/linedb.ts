@@ -69,7 +69,53 @@ export interface AttachmentSources {
   };
 }
 export interface ChatHistory { chatId: string; name: string | null; messages: LineMessage[]; coverage?: ChatCoverage; }
-export interface ChatSummary { chatId: string; name: string | null; lastUpdated: string | null; isGroup: boolean; }
+export interface ChatSummary {
+  chatId: string;
+  name: string | null;
+  lastUpdated: string | null;
+  isGroup: boolean;
+  unreadCount?: number;
+  firstUnreadId?: string | null;
+}
+export interface LineChangeRow {
+  rowid: number;
+  id: string;
+  chatId: string;
+  chat: string | null;
+  chatKind: "1:1" | "group" | "room" | "square" | "other";
+  isGroup: boolean;
+  senderMid: string | null;
+  sender: string | null;
+  direction: "in" | "out";
+  time: string | null;
+  ts: number | null;
+  contentType: number | null;
+  text: string | null;
+  replyTo: string | null;
+  attachment?: AttachmentMeta;
+}
+export interface LineChangesResult {
+  cursor: number;
+  maxRowid: number;
+  sinceRowid: number;
+  overlap: number;
+  hasMore: boolean;
+  myMid: string | null;
+  rows: LineChangeRow[];
+}
+export interface DbHealth {
+  ok: boolean;
+  helperInstalled: boolean;
+  decryptOk: boolean;
+  db: string | null;
+  walBytes: number;
+  lineRunning: boolean;
+  messageCount: number;
+  maxRowid: number;
+  chatCount: number;
+  newestMessage: string | null;
+  newestAgeSeconds: number | null;
+}
 /** How much of a chat's history is actually stored in THIS Mac's local LINE DB.
  *  The DB only holds what LINE Desktop has synced locally — older messages that
  *  were never loaded are absent, hence `mayExcludeRemoteUnsyncedHistory`. */
@@ -118,6 +164,32 @@ export interface OutgoingFileMessage { id: string; ts: number; metadata: Record<
 export const outgoingFiles = (chatId: string, since = 0) => run<OutgoingFileMessage[]>(["files", chatId, "--since", String(since)]);
 
 export const dbStatus = () => run<DbStatus>(["status"]);
+export const dbHealth = () => run<DbHealth>(["health"]);
+export function readChanges(
+  opts: { sinceRowid?: number; overlap?: number; limit?: number } = {},
+): Promise<LineChangesResult> {
+  const sinceRowid = opts.sinceRowid ?? 0;
+  const overlap = opts.overlap ?? 0;
+  const limit = opts.limit ?? 500;
+  if (!Number.isInteger(sinceRowid) || sinceRowid < 0) {
+    return Promise.reject(new Error("sinceRowid must be an integer >= 0."));
+  }
+  if (!Number.isInteger(overlap) || overlap < 0) {
+    return Promise.reject(new Error("overlap must be an integer >= 0."));
+  }
+  if (!Number.isInteger(limit) || limit < 1) {
+    return Promise.reject(new Error("limit must be an integer >= 1."));
+  }
+  return run<LineChangesResult>([
+    "changes",
+    "--since-rowid",
+    String(sinceRowid),
+    "--overlap",
+    String(overlap),
+    "--limit",
+    String(limit),
+  ]);
+}
 export const listChats = (limit = 50) => run<ChatSummary[]>(["list-chats", "--limit", String(limit)]);
 /** Every chat in the local DB (no practical limit). Ground truth for the send
  *  guard's DB cross-check (identity + group status), independent of header OCR. */
